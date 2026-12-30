@@ -848,6 +848,8 @@ impl World {
                         self.traders[i].cash_eur -= cost;
                         if let Some(pop) = self.pops.iter_mut().find(|h| h.market_id == ma && h.currency_id == curr::EUR) {
                             pop.cash += cost;
+                        } else if let Some(pop) = self.pops.iter_mut().find(|h| h.currency_id == curr::EUR) {
+                            pop.cash += cost;
                         }
                         self.traders[i].inv_a[c] -= ship;
                         self.traders[i].inv_b[c] += ship;
@@ -859,6 +861,8 @@ impl World {
                     if self.traders[i].cash_eur >= cost {
                         self.traders[i].cash_eur -= cost;
                         if let Some(pop) = self.pops.iter_mut().find(|h| h.market_id == mb && h.currency_id == curr::EUR) {
+                            pop.cash += cost;
+                        } else if let Some(pop) = self.pops.iter_mut().find(|h| h.currency_id == curr::EUR) {
                             pop.cash += cost;
                         }
                         self.traders[i].inv_b[c] -= ship;
