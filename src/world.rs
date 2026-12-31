@@ -569,6 +569,72 @@ impl World {
                 self.bankruptcies += 1;
                 continue;
             }
+
+            // Realistic mortgage cap-rate valuation
+            let exp_rent = d.beliefs[comm::HOUSING].est;
+            let cap_rate = (0.04 + (b.lending_rate / 100.0)).max(0.045);
+            d.house_price = (exp_rent * 1.45) / cap_rate;
+
+            let occ_ratio = d.housing_stock / d.land_cap.max(1.0);
+            let build_mult = 1.0 + 1.8 * occ_ratio * occ_ratio;
+            d.steel_per_unit = 2.6 * build_mult;
+            d.labor_per_unit = 2.0 * build_mult;
+
+            let exp_unit_cost = d.steel_per_unit * d.beliefs[comm::STEEL].est
+                + d.labor_per_unit * d.beliefs[comm::MANUAL_LABOR].est;
+            let unit_margin = (d.house_price - exp_unit_cost) / exp_unit_cost.max(1.0);
+            let max_build_wk = (d.housing_stock * 0.011).max(0.25);
+
+            if unit_margin > 0.08 && (!b.credit_frozen || d.cash >= exp_unit_cost * 0.5) {
+                let intensity = ((unit_margin - 0.05) * 1.6).clamp(0.10, 1.0);
+                d.target_build = max_build_wk * intensity;
+            } else if occ_ratio < 0.55 {
+                d.target_build = max_build_wk * 0.05;
+            } else {
+                d.target_build = 0.0;
+            }
+
+            if d.target_build > 0.05 && unit_margin > 0.10 && !b.credit_frozen {
+                let cash_need = d.target_build * exp_unit_cost * 1.4;
+                if d.cash < cash_need {
+                    let car_cap = b.car_lending_capacity();
+                    let max_dev_debt = d.housing_stock * 80.0 * scale;
+                    let want = (cash_need - d.cash).min((max_dev_debt - d.debt).max(0.0));
+                    let grant = want.min(car_cap * 0.25);
+                    if grant > 1.0 {
+                        b.loans += grant;
+                        net_credit[cur] += grant;
+                        d.cash += grant;
+                        d.debt += grant;
+                    }
+                }
+            }
+        }
+
+        // Phase 1: Labor double auctions
+        for i in 0..self.pops.len() {
+            let h = &self.pops[i];
+            let mid = h.market_id;
+            let cid = self.markets[mid].country_id;
+            let min_w = self.countries[cid].min_wage;
+            let tax_r = self.countries[cid].tax_rate;
+            let ask_p = (h.beliefs[h.labor_comm].est * 0.96).max(min_w);
+            let supply = h.labor_force();
+            if supply > 1e-4 {
+                self.markets[mid].asks[h.labor_comm].push(Order {
+                    agent: AgentRef::Pop(i),
+                    price: ask_p,
+                    qty: supply,
+                    tax_rate: tax_r,
+                });
+            }
+        }
+
+        for i in 0..self.producers.len() {
+            let p = &self.producers[i];
+            if p.bankrupt || p.capacity <= 0.1 {
+                continue;
+            }
             let rcp = &RECIPES[p.recipe_id];
             let mid = p.market_id;
             let cid = self.markets[mid].country_id;
