@@ -497,7 +497,8 @@ impl World {
 
         for d in &mut self.developers {
             if d.bankrupt {
-                d.avail_rent = 0.0;
+                // Receivership: no new construction, but existing homes stay on the rental market.
+                d.avail_rent = d.housing_stock;
                 d.target_build = 0.0;
                 continue;
             }
@@ -844,16 +845,21 @@ impl World {
                 let pb_local = self.markets[mb].clearing_price[c];
                 let pa_eur = if ca == curr::CHF { pa_local / fx } else { pa_local };
                 let pb_eur = if cb == curr::CHF { pb_local / fx } else { pb_local };
-                if t.inv_a[c] > 0.1 {
+                // Buy only while total stock is low, and never bid and ask in the same book.
+                let stock = t.inv_a[c] + t.inv_b[c];
+                let room = stock < 24.0;
+                let buy_a = room && pb_eur > pa_eur + t.freight_eur * 1.1 && t.inv_a[c] < 24.0;
+                let buy_b = room && pa_eur > pb_eur + t.freight_eur * 1.1 && t.inv_b[c] < 24.0;
+                if t.inv_a[c] > 0.1 && !buy_a {
                     self.markets[ma].asks[c].push(Order { agent: AgentRef::Trader(i), price: pa_local * 0.94, qty: t.inv_a[c], tax_rate: t.tariff_ab });
                 }
-                if t.inv_b[c] > 0.1 {
+                if t.inv_b[c] > 0.1 && !buy_b {
                     self.markets[mb].asks[c].push(Order { agent: AgentRef::Trader(i), price: pb_local * 0.94, qty: t.inv_b[c], tax_rate: t.tariff_ab });
                 }
-                if pb_eur > pa_eur + t.freight_eur * 1.1 && t.inv_a[c] < 24.0 {
+                if buy_a {
                     self.markets[ma].bids[c].push(Order { agent: AgentRef::Trader(i), price: pa_local * 1.05, qty: 8.0, tax_rate: 0.0 });
                 }
-                if pa_eur > pb_eur + t.freight_eur * 1.1 && t.inv_b[c] < 24.0 {
+                if buy_b {
                     self.markets[mb].bids[c].push(Order { agent: AgentRef::Trader(i), price: pb_local * 1.05, qty: 8.0, tax_rate: 0.0 });
                 }
             }
@@ -1274,5 +1280,34 @@ mod tests {
         }
         assert!(w.developers[d_id].bankrupt);
         assert_eq!(w.developers[d_id].debt, 0.0);
+    }
+
+    #[test]
+    fn loan_invariant_holds_in_all_scenarios() {
+        for scenario in 0..4 {
+            let mut w = World::seed_three_markets(scenario == 1);
+            for tick in 1..=100 {
+                if tick == 21 && scenario == 2 {
+                    w.producers[0].capacity *= 0.30;
+                }
+                if tick == 21 && scenario == 3 {
+                    w.cbs[curr::EUR].policy_rate += 5.0;
+                }
+                w.step_tick();
+                for b in &w.banks {
+                    let owed: f64 = w.producers.iter().filter(|p| p.market_id == b.market_id).map(|p| p.debt).sum::<f64>()
+                        + w.developers.iter().filter(|d| d.market_id == b.market_id).map(|d| d.debt).sum::<f64>();
+                    assert!((b.loans - owed).abs() < 1e-6, "scenario {} tick {} {}: {} != {}", scenario, tick, b.name, b.loans, owed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn defaulted_developer_homes_stay_rentable() {
+        let mut w = World::seed_three_markets(false);
+        w.developers[0].bankrupt = true;
+        w.step_tick();
+        assert!(w.markets[0].last_vol[crate::comm::HOUSING] > 0.0);
     }
 }
