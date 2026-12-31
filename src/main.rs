@@ -148,11 +148,10 @@ fn main() {
     let eu_built_ecb = shock_ecb.developers[0].units_built + shock_ecb.developers[1].units_built;
 
     // Item 3: Stricter invariant checks
-    let min_wage_ok = flt
-        .pops
-        .iter()
-        .filter(|h| h.market_id == 2 && h.labor_comm == comm::MANUAL_LABOR && h.last_emp > 1e-4)
-        .all(|h| h.last_wage >= flt.countries[2].min_wage - 1e-4);
+    // Fails if nobody is employed, so it cannot pass on an empty set.
+    let zh_employed: Vec<_> = flt.pops.iter().filter(|h| h.market_id == 2 && h.last_emp > 1e-4).collect();
+    let min_wage_ok = !zh_employed.is_empty()
+        && zh_employed.iter().all(|h| h.last_wage >= flt.countries[2].min_wage - 1e-4);
     let zh_food_imp = flt.traders[1].net_flow_ab[1] + flt.traders[2].net_flow_ab[1];
     let peg_active = (peg.cbs[1].eur_reserves - 10_000.0).abs() > 100.0
         && (peg.fx.rate - peg.cbs[1].peg_target).abs() <= 0.015;
@@ -190,6 +189,14 @@ fn main() {
         println!("  [{}] {}", if ok { "PASS" } else { "FAIL" }, label);
     }
     println!("OVERALL: {}/{} INVARIANTS PASSED", passed, checks.len());
+
+    // Plausibility warning (not gated). The 15% ceiling is a placeholder.
+    let force: f64 = flt.pops.iter().map(|h| h.labor_force()).sum();
+    let employed: f64 = flt.pops.iter().map(|h| h.last_emp).sum();
+    let unemp = 100.0 * (1.0 - employed / force);
+    if unemp > 15.0 {
+        println!("WARNING: unemployment at week 100 is {:.1}%", unemp);
+    }
 
     // Item 3: Exit non-zero if any check fails
     if passed != checks.len() {
