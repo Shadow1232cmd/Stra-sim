@@ -109,9 +109,11 @@ pub struct Bank {
 }
 
 impl Bank {
-    /// Capital Adequacy Ratio (equity / loans). Returns 1.0 when there are no active loans.
+    /// Capital Adequacy Ratio (equity / loans). Returns 0.0 if insolvent, else 1.0 when there are no active loans.
     pub fn car(&self) -> f64 {
-        if self.loans > 1.0 {
+        if self.equity <= 0.0 {
+            0.0
+        } else if self.loans > 1.0 {
             self.equity / self.loans
         } else {
             1.0
@@ -179,5 +181,16 @@ mod tests {
         assert!(b.credit_frozen);
         assert_eq!(b.car_lending_capacity(), 0.0);
         assert!(b.lending_rate > 3.5);
+    }
+
+    #[test]
+    fn insolvent_bank_with_no_loans_is_frozen() {
+        let mut b = Bank {
+            id: 0, market_id: 0, currency_id: curr::EUR, name: "Insolvent", deposits: 0.0,
+            loans: 0.0, equity: -100.0, lending_rate: 2.0, deposit_rate: 0.1, npl_cum: 0.0, credit_frozen: false,
+        };
+        b.update_rates(0.25);
+        assert!(b.credit_frozen);
+        assert_eq!(b.car_lending_capacity(), 0.0);
     }
 }
