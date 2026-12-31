@@ -2,39 +2,35 @@ use stra_sim::world::World;
 use stra_sim::{comm, curr};
 
 fn main() {
-    // 1. Seed the four parallel simulation branches
     let mut flt = World::seed_three_markets(false);
     let mut peg = World::seed_three_markets(true);
     let mut shock_mine = World::seed_three_markets(false);
     let mut shock_ecb = World::seed_three_markets(false);
 
-    // 2. Run 20-week warmup before applying counterfactual shocks
-    println!("--- 0. EARLY-TICK HEALTH TRACE (Control, Ruhr & Aquitaine) ---");
+    // 1. Run 20-week warmup & log sector cash distribution (Item 5: Diagnosis)
+    println!("--- 0. EARLY-TICK HEALTH TRACE & SECTOR CASH (Control) ---");
     for w in 1..=20 {
         flt.step_tick();
         peg.step_tick();
         shock_mine.step_tick();
         shock_ecb.step_tick();
         if matches!(w, 1 | 2 | 5 | 10 | 20) {
-            let rp = &flt.markets[0].clearing_price;
-            let ap = &flt.markets[1].clearing_price;
+            let pop_cash: f64 = flt.pops.iter().map(|h| h.cash + h.deposits).sum();
+            let prod_cash: f64 = flt.producers.iter().map(|p| p.cash).sum();
+            let dev_cash: f64 = flt.developers.iter().map(|d| d.cash).sum();
+            let tr_cash: f64 = flt.traders.iter().map(|t| t.cash_eur + t.cash_chf).sum();
+            let treas_cash: f64 = flt.countries.iter().map(|c| c.treasury).sum();
+            let bank_eq: f64 = flt.banks.iter().map(|b| b.equity).sum();
+            let avg_unemp: f64 = flt.pops.iter().map(|h| h.unemp_rate).sum::<f64>()
+                / flt.pops.len().max(1) as f64;
             println!(
-                "Wk {:>2} | Ruhr Raw:{:>6.2} Food:{:>6.2} Stl:{:>5.2} Gds:{:>6.2} Unemp:{:>4.0}% | Aq Raw:{:>6.2} Food:{:>6.2} Unemp:{:>4.0}% | MineRuns:{:>4.1}",
-                w,
-                rp[comm::RAW_MAT],
-                rp[comm::FOOD],
-                rp[comm::STEEL],
-                rp[comm::GOODS],
-                flt.pops[0].unemp_rate * 100.0,
-                ap[comm::RAW_MAT],
-                ap[comm::FOOD],
-                flt.pops[2].unemp_rate * 100.0,
-                flt.producers[0].last_runs
+                "Wk {:>2} | Pops:{:>7.0} | Prod:{:>7.0} | Dev:{:>6.0} | Trad:{:>7.0} | Treas:{:>6.0} | BankEq:{:>6.0} | Unemp:{:>4.1}%",
+                w, pop_cash, prod_cash, dev_cash, tr_cash, treas_cash, bank_eq, avg_unemp * 100.0
             );
         }
     }
 
-    // 3. Apply shocks at Week 20
+    // 2. Apply counterfactual shocks at Week 20
     shock_mine.producers[0].capacity *= 0.30;    // Ruhr Mine -70%
     shock_ecb.cbs[curr::EUR].policy_rate += 5.0; // ECB +500 bps
 
@@ -55,15 +51,21 @@ fn main() {
         .max(shock_ecb.max_res[curr::CHF]);
 
     println!("=========================================================================");
-    println!(" STRA-SIM — FULL-STACK VERIFICATION (MODULAR CARGO BUILD)             ");
+    println!(" STRA-SIM — FULL-STACK VERIFICATION SCORECARD (WEEK 100)                 ");
     println!("=========================================================================");
     println!(
         "EUR M1: Init={:.1} | Final={:.1} | NetCredit={:+.1} | Max Residual={:.12}",
-        flt.init_m1[0], flt.total_m1(0), flt.cum_credit[0], max_eur_res
+        flt.init_m1[curr::EUR],
+        flt.total_m1(curr::EUR),
+        flt.cum_credit[curr::EUR],
+        max_eur_res
     );
     println!(
         "CHF M1: Init={:.1} | Final={:.1} | NetCredit={:+.1} | Max Residual={:.12}",
-        flt.init_m1[1], flt.total_m1(1), flt.cum_credit[1], max_chf_res
+        flt.init_m1[curr::CHF],
+        flt.total_m1(curr::CHF),
+        flt.cum_credit[curr::CHF],
+        max_chf_res
     );
 
     println!("\n--- 1. LOCAL CURRENCY CLEARING PRICES (Week 100 Floating FX) ---");
@@ -96,46 +98,39 @@ fn main() {
     println!("\n--- 3. COMMERCIAL BANKS & ENDOGENOUS CREDIT (Week 100 Floating FX) ---");
     for b in &flt.banks {
         let cur = if b.currency_id == curr::EUR { "EUR" } else { "CHF" };
-        let car = if b.loans > 1.0 { (b.equity / b.loans) * 100.0 } else { 99.9 };
+        let car = b.car() * 100.0;
         println!(
             "{:<26} ({}) | Dep:{:>7.0} | Loans:{:>7.0} | Eq:{:>6.0} | CAR:{:>5.1}% | Rate:{:>4.1}% | NPLs:{:>5.0} | Frozen:{}",
             b.name, cur, b.deposits, b.loans, b.equity, car, b.lending_rate, b.npl_cum, b.credit_frozen
         );
     }
 
-    println!("\n--- 4. POP DEMOGRAPHICS & WORKFORCE PARTICIPATION (Week 100 Floating FX) ---");
+    println!("\n--- 4. HOUSING, RENTS & DEVELOPER CONSTRUCTION (Week 100 Floating FX) ---");
+    for d in &flt.developers {
+        let m = &flt.markets[d.market_id];
+        let code = if d.currency_id == curr::EUR { "EUR" } else { "CHF" };
+        let occ = (d.housing_stock / d.land_cap.max(1.0)) * 100.0;
+        let rent_local = m.clearing_price[comm::HOUSING];
+        let rent_eur = if d.currency_id == curr::CHF {
+            rent_local / flt.fx.rate
+        } else {
+            rent_local
+        };
+        println!(
+            "{:<16} ({}) | Stock:{:>5.1}/{:>5.0} ({:>4.0}% Cap) | Rent:{:>5.2} ({:>5.2} EUR) | Built:{:>5.1} | Debt:{:>6.0} | Bankrupt:{}",
+            m.name, code, d.housing_stock, d.land_cap, occ, rent_local, rent_eur, d.units_built, d.debt, d.bankrupt
+        );
+    }
+
+    println!("\n--- 5. POP DEMOGRAPHICS & WORKFORCE PARTICIPATION (Week 100 Floating FX) ---");
     for h in &flt.pops {
         let m_name = flt.markets[h.market_id].name;
         let l_name = if h.labor_comm == comm::MANUAL_LABOR { "Manual " } else { "Skilled" };
         println!(
-            "{:<15} | {} | Pop:{:>5.1} | LF:{:>5.1} ({:>4.0}%) | Emp:{:>5.1} | Unemp:{:>5.1}% | Dep:{:>4.1} | SoL:{:>5.2}",
-            m_name,
-            l_name,
-            h.size,
-            h.labor_force(),
-            h.workforce_ratio * 100.0,
-            h.last_emp,
-            h.unemp_rate * 100.0,
-            h.dependents(),
-            h.sol
+            "{:<15} | {} | Pop:{:>5.1} | LF:{:>5.1} ({:>4.0}%) | Emp:{:>5.1} | Unemp:{:>5.1}% | SoL:{:>5.2}",
+            m_name, l_name, h.size, h.labor_force(), h.workforce_ratio * 100.0, h.last_emp, h.unemp_rate * 100.0, h.sol
         );
     }
-
-    let ch_exp_flt = -(flt.traders[1].net_flow_ab[3] + flt.traders[2].net_flow_ab[3]);
-    let ch_exp_peg = -(peg.traders[1].net_flow_ab[3] + peg.traders[2].net_flow_ab[3]);
-    println!("\n--- 5. FLOATING FX vs TWO-SIDED SNB 1.20 PEG (Week 100) ---");
-    println!(
-        "Floating FX  | EUR/CHF: {:.4} | SNB EUR Res: {:>7.0}         | CH Goods Exp:{:>5.1}/wk | ZH SoL:{:>5.2}",
-        flt.fx.rate, flt.cbs[1].eur_reserves, ch_exp_flt, flt.pops[5].sol
-    );
-    println!(
-        "SNB 1.20 Peg | EUR/CHF: {:.4} | SNB EUR Res: {:>7.0} ({:>+6.0}) | CH Goods Exp:{:>5.1}/wk | ZH SoL:{:>5.2}",
-        peg.fx.rate,
-        peg.cbs[1].eur_reserves,
-        peg.cbs[1].eur_reserves - 10_000.0,
-        ch_exp_peg,
-        peg.pops[5].sol
-    );
 
     let base_ruhr_steel_p = flt.markets[0].clearing_price[comm::STEEL];
     let mine_ruhr_steel_p = shock_mine.markets[0].clearing_price[comm::STEEL];
@@ -152,27 +147,38 @@ fn main() {
     let eu_built_flt = flt.developers[0].units_built + flt.developers[1].units_built;
     let eu_built_ecb = shock_ecb.developers[0].units_built + shock_ecb.developers[1].units_built;
 
-    let min_wage_ok = flt.markets[2].clearing_price[comm::MANUAL_LABOR] >= flt.countries[2].min_wage - 1e-4;
+    // Item 3: Stricter invariant checks
+    let min_wage_ok = flt
+        .pops
+        .iter()
+        .filter(|h| h.market_id == 2 && h.labor_comm == comm::MANUAL_LABOR && h.last_emp > 1e-4)
+        .all(|h| h.last_wage >= flt.countries[2].min_wage - 1e-4);
     let zh_food_imp = flt.traders[1].net_flow_ab[1] + flt.traders[2].net_flow_ab[1];
-    let peg_active = (peg.cbs[1].eur_reserves - 10_000.0).abs() > 100.0;
+    let peg_active = (peg.cbs[1].eur_reserves - 10_000.0).abs() > 100.0
+        && (peg.fx.rate - peg.cbs[1].peg_target).abs() <= 0.015;
     let ruhr_rent_eur = flt.markets[0].clearing_price[comm::HOUSING];
     let aq_rent_eur = flt.markets[1].clearing_price[comm::HOUSING];
     let zh_rent_eur = flt.markets[2].clearing_price[comm::HOUSING] / flt.fx.rate;
+    let fx_not_clamped = flt.fx.rate > 0.46 && flt.fx.rate < 2.49;
     let tot_built_flt: f64 = flt.developers.iter().map(|d| d.units_built).sum();
-    let wf_ok = flt.pops.iter().all(|h| h.labor_force() < h.size && h.last_emp <= h.labor_force() + 1e-6);
+    let wf_ok = flt
+        .pops
+        .iter()
+        .all(|h| h.labor_force() < h.size && h.last_emp <= h.labor_force() + 1e-6);
 
-    let checks: [(&str, bool); 11] = [
+    let checks: [(&str, bool); 12] = [
         ("1. EUR Zero-Vault Endogenous M1 Conservation (<1e-8)", max_eur_res < 1e-8),
         ("2. CHF Zero-Vault Endogenous M1 Conservation (<1e-8)", max_chf_res < 1e-8),
         ("3. Swiss Minimum Wage Floor Enforced in Labor Auction", min_wage_ok),
         ("4. Spatial Arbitrage Feeds Farm-Less Zurich (Food > 0)", zh_food_imp > 1.0 && flt.pops[5].sol > 6.0),
         ("5. Endogenous Commercial Bank Credit Active (Loans > 0)", base_eur_loans > 1_000.0),
-        ("6. Two-Sided SNB 1.20 FX Peg Actively Defends Rate", peg_active),
+        ("6. Two-Sided SNB 1.20 FX Peg Actively Defends Rate (In Band)", peg_active),
         ("7. Physical Mine -70% Shock Raises Steel & Cuts Runs", mine_ruhr_steel_p > base_ruhr_steel_p && mine_steel_runs < base_steel_runs),
         ("8. ECB +500 bps Hike Raises Bank Rate & Cuts EUR Loans", shock_ecb.banks[0].lending_rate > flt.banks[0].lending_rate && ecb_eur_loans < base_eur_loans),
-        ("9. Tight Zurich Zoning Raises Rent Above DE & FR (EUR)", zh_rent_eur > ruhr_rent_eur && zh_rent_eur > aq_rent_eur),
+        ("9. Tight Zurich Zoning Raises Rent Above DE & FR (FX Unclamped)", fx_not_clamped && zh_rent_eur > ruhr_rent_eur && zh_rent_eur > aq_rent_eur),
         ("10. Developers Physically Build Housing (Steel + Labor)", tot_built_flt > 1.0),
         ("11. ECB +500 bps Hike Cuts P/R Multiple & Construction", eu_pr_ecb < eu_pr_flt && eu_built_ecb < eu_built_flt),
+        ("12. Pop Workforce Ratio Caps Labor Supply", wf_ok),
     ];
 
     println!("\n--- 6. FULL-STACK INVARIANT SCORECARD ---");
@@ -183,9 +189,10 @@ fn main() {
         }
         println!("  [{}] {}", if ok { "PASS" } else { "FAIL" }, label);
     }
-    println!("  [{}] 12. Pop Workforce Ratio Caps Labor Supply", if wf_ok { "PASS" } else { "FAIL" });
-    if wf_ok {
-        passed += 1;
+    println!("OVERALL: {}/{} INVARIANTS PASSED", passed, checks.len());
+
+    // Item 3: Exit non-zero if any check fails
+    if passed != checks.len() {
+        std::process::exit(1);
     }
-    println!("OVERALL: {}/12 INVARIANTS PASSED", passed);
 }
