@@ -65,6 +65,8 @@ pub struct Developer {
     pub units_built: f64,
     pub cash: f64,
     pub debt: f64,
+    pub distress_weeks: u32,
+    pub bankrupt: bool,
     pub beliefs: [PriceBelief; NUM_COMMS],
 }
 
@@ -422,19 +424,24 @@ impl World {
                 if p.cash >= interest {
                     p.cash -= interest;
                     b.equity += interest;
+                    p.distress_weeks = 0;
                 } else {
                     let unpaid = interest - p.cash.max(0.0);
                     let paid = p.cash.max(0.0);
                     p.cash -= paid;
                     b.equity += paid;
-                    p.debt += unpaid * 0.25;
+                    // Item 2: Capitalize 100% of unpaid interest to borrower debt, bank loans, equity & net_credit
+                    p.debt += unpaid;
+                    b.loans += unpaid;
+                    b.equity += unpaid;
+                    net_credit[cur] += unpaid;
                     p.distress_weeks += 1;
                 }
                 let repay = (p.debt * 0.015).min(p.cash.max(0.0) * 0.30);
                 if repay > 1e-6 {
                     p.cash -= repay;
                     p.debt -= repay;
-                    b.loans = (b.loans - repay).max(0.0);
+                    b.loans -= repay;
                     net_credit[cur] -= repay;
                 }
             }
@@ -449,12 +456,12 @@ impl World {
                 let recover = p.cash.max(0.0).min(p.debt);
                 p.cash -= recover;
                 p.debt -= recover;
-                b.loans = (b.loans - recover).max(0.0);
+                b.loans -= recover;
                 net_credit[cur] -= recover;
 
                 let npl = p.debt;
                 if npl > 0.0 {
-                    b.loans = (b.loans - npl).max(0.0);
+                    b.loans -= npl;
                     b.equity -= npl;
                     b.npl_cum += npl;
                     net_credit[cur] -= npl;
@@ -489,6 +496,11 @@ impl World {
         }
 
         for d in &mut self.developers {
+            if d.bankrupt {
+                d.avail_rent = 0.0;
+                d.target_build = 0.0;
+                continue;
+            }
             let mid = d.market_id;
             let cur = d.currency_id;
             let scale = if cur == curr::CHF { self.fx.rate } else { 1.0 };
@@ -513,91 +525,48 @@ impl World {
                 if d.cash >= interest {
                     d.cash -= interest;
                     b.equity += interest;
+                    d.distress_weeks = 0;
                 } else {
+                    // Items 1 & 2: Capitalize 100% of unpaid interest to d.debt, b.loans, b.equity & net_credit
                     let unpaid = interest - d.cash.max(0.0);
                     let paid = d.cash.max(0.0);
                     d.cash -= paid;
                     b.equity += paid;
-                    let writeoff = unpaid.min(d.debt);
-                    if writeoff > 0.0 {
-                        d.debt -= writeoff;
-                        b.loans = (b.loans - writeoff).max(0.0);
-                        b.equity -= writeoff;
-                        b.npl_cum += writeoff;
-                        net_credit[cur] -= writeoff;
-                    }
+                    d.debt += unpaid;
+                    b.loans += unpaid;
+                    b.equity += unpaid;
+                    net_credit[cur] += unpaid;
+                    d.distress_weeks += 1;
                 }
                 let repay = (d.debt * 0.015).min(d.cash.max(0.0) * 0.25);
                 if repay > 1e-6 {
                     d.cash -= repay;
                     d.debt -= repay;
-                    b.loans = (b.loans - repay).max(0.0);
+                    b.loans -= repay;
                     net_credit[cur] -= repay;
                 }
             }
 
-            let exp_rent = d.beliefs[comm::HOUSING].est;
-            let cap_rate = (0.04 + (b.lending_rate / 100.0)).max(0.045);
-            d.house_price = (exp_rent * 1.45) / cap_rate;
+            // Item 1: Developer default after 8 consecutive missed weeks (same as producers)
+            if d.distress_weeks >= 8 {
+                let recover = d.cash.max(0.0).min(d.debt);
+                d.cash -= recover;
+                d.debt -= recover;
+                b.loans -= recover;
+                net_credit[cur] -= recover;
 
-            let occ_ratio = d.housing_stock / d.land_cap.max(1.0);
-            let build_mult = 1.0 + 1.8 * occ_ratio * occ_ratio;
-            d.steel_per_unit = 2.6 * build_mult;
-            d.labor_per_unit = 2.0 * build_mult;
-
-            let exp_unit_cost = d.steel_per_unit * d.beliefs[comm::STEEL].est
-                + d.labor_per_unit * d.beliefs[comm::MANUAL_LABOR].est;
-            let unit_margin = (d.house_price - exp_unit_cost) / exp_unit_cost.max(1.0);
-            let max_build_wk = (d.housing_stock * 0.011).max(0.25);
-
-            if unit_margin > 0.08 && (!b.credit_frozen || d.cash >= exp_unit_cost * 0.5) {
-                let intensity = ((unit_margin - 0.05) * 1.6).clamp(0.10, 1.0);
-                d.target_build = max_build_wk * intensity;
-            } else if occ_ratio < 0.55 {
-                d.target_build = max_build_wk * 0.05;
-            } else {
-                d.target_build = 0.0;
-            }
-
-            if d.target_build > 0.05 && unit_margin > 0.10 && !b.credit_frozen {
-                let cash_need = d.target_build * exp_unit_cost * 1.4;
-                if d.cash < cash_need {
-                    let car_cap = b.car_lending_capacity();
-                    let max_dev_debt = d.housing_stock * 80.0 * scale;
-                    let want = (cash_need - d.cash).min((max_dev_debt - d.debt).max(0.0));
-                    let grant = want.min(car_cap * 0.25);
-                    if grant > 1.0 {
-                        b.loans += grant;
-                        net_credit[cur] += grant;
-                        d.cash += grant;
-                        d.debt += grant;
-                    }
+                let npl = d.debt;
+                if npl > 0.0 {
+                    b.loans -= npl;
+                    b.equity -= npl;
+                    b.npl_cum += npl;
+                    net_credit[cur] -= npl;
+                    d.debt = 0.0;
                 }
-            }
-        }
-
-        // Phase 1: Labor double auctions
-        for i in 0..self.pops.len() {
-            let h = &self.pops[i];
-            let mid = h.market_id;
-            let cid = self.markets[mid].country_id;
-            let min_w = self.countries[cid].min_wage;
-            let tax_r = self.countries[cid].tax_rate;
-            let ask_p = (h.beliefs[h.labor_comm].est * 0.96).max(min_w);
-            let supply = h.labor_force();
-            if supply > 1e-4 {
-                self.markets[mid].asks[h.labor_comm].push(Order {
-                    agent: AgentRef::Pop(i),
-                    price: ask_p,
-                    qty: supply,
-                    tax_rate: tax_r,
-                });
-            }
-        }
-
-        for i in 0..self.producers.len() {
-            let p = &self.producers[i];
-            if p.bankrupt || p.capacity <= 0.1 {
+                d.avail_rent = 0.0;
+                d.target_build = 0.0;
+                d.bankrupt = true;
+                self.bankruptcies += 1;
                 continue;
             }
             let rcp = &RECIPES[p.recipe_id];
@@ -926,6 +895,162 @@ impl World {
             }
         }
 
+        // Monthly Developer dividends, Producer expansion/automation & Greenfield AI
+        if self.tick % 4 == 0 {
+            for d in &mut self.developers {
+                let buf = d.housing_stock * 12.0;
+                if d.cash > buf {
+                    let div = (d.cash - buf) * 0.30;
+                    d.cash -= div;
+                    if let Some(pop) = self.pops.iter_mut().find(|h| h.market_id == d.market_id && h.labor_comm == comm::SKILLED_LABOR) {
+                        pop.cash += div;
+                    }
+                }
+            }
+
+            for p in &mut self.producers {
+                if p.bankrupt || p.capacity <= 0.1 {
+                    continue;
+                }
+                let mid = p.market_id;
+                let cur = p.currency_id;
+                let scale = if cur == curr::CHF { self.fx.rate } else { 1.0 };
+                let rcp = &RECIPES[p.recipe_id];
+
+                let out_p = self.markets[mid].clearing_price[rcp.out_comm];
+                let unit_cost = rcp.in_raw * self.markets[mid].clearing_price[comm::RAW_MAT]
+                    + rcp.in_steel * self.markets[mid].clearing_price[comm::STEEL]
+                    + rcp.in_manual * self.markets[mid].clearing_price[comm::MANUAL_LABOR]
+                    + rcp.in_skilled * self.markets[mid].clearing_price[comm::SKILLED_LABOR];
+                let margin = (out_p - unit_cost) / unit_cost.max(1.0);
+                let util = p.last_runs / p.capacity.max(0.1);
+                let hurdle = 0.08 + (self.banks[mid].lending_rate / 100.0) * 1.2;
+
+                if util > 0.72 && margin > hurdle && p.capacity < 120.0 {
+                    let add_k = (p.capacity * 0.12).max(2.0);
+                    let capex = add_k * 22.0 * scale;
+                    let b = &mut self.banks[mid];
+                    if p.cash >= capex {
+                        p.cash -= capex;
+                        if let Some(pop) = self.pops.iter_mut().find(|h| h.market_id == mid && h.labor_comm == comm::MANUAL_LABOR) {
+                            pop.cash += capex;
+                        }
+                        p.capacity += add_k;
+                    } else if !b.credit_frozen {
+                        let car_cap = b.car_lending_capacity();
+                        if car_cap >= capex {
+                            b.loans += capex;
+                            net_credit[cur] += capex;
+                            p.debt += capex;
+                            if let Some(pop) = self.pops.iter_mut().find(|h| h.market_id == mid && h.labor_comm == comm::MANUAL_LABOR) {
+                                pop.cash += capex;
+                            }
+                            p.capacity += add_k;
+                        }
+                    }
+                }
+
+                if let Some(auto_id) = rcp.auto_upgrade_to {
+                    let retool_cost = rcp.retool_cost_eur * scale;
+                    let w_s = self.markets[mid].clearing_price[comm::SKILLED_LABOR];
+                    if w_s >= 10.0 * scale && margin > 0.12 && util > 0.65 && p.debt < p.capacity * 45.0 * scale {
+                        let b = &mut self.banks[mid];
+                        let can_fund = p.cash >= retool_cost
+                            || (!b.credit_frozen && b.car_lending_capacity() >= retool_cost);
+                        if can_fund {
+                            if p.cash >= retool_cost {
+                                p.cash -= retool_cost;
+                            } else {
+                                b.loans += retool_cost;
+                                net_credit[cur] += retool_cost;
+                                p.debt += retool_cost;
+                            }
+                            if let Some(pop) = self.pops.iter_mut().find(|h| h.market_id == mid && h.labor_comm == comm::SKILLED_LABOR) {
+                                pop.cash += retool_cost;
+                            }
+                            p.recipe_id = auto_id;
+                            p.was_automated = true;
+                            self.automations_triggered += 1;
+                        }
+                    }
+                }
+            }
+
+            for mid in 0..self.markets.len() {
+                let active_firms = self.producers.iter().filter(|p| p.market_id == mid && !p.bankrupt).count();
+                if active_firms >= 5 || self.banks[mid].credit_frozen {
+                    continue;
+                }
+                let has_labor_slack = self.pops.iter().any(|h| h.market_id == mid && h.unemp_rate > 0.08);
+                if !has_labor_slack {
+                    continue;
+                }
+                let cur = self.markets[mid].currency_id;
+                let scale = if cur == curr::CHF { self.fx.rate } else { 1.0 };
+                let has_ore = self.markets[mid].has_ore;
+                let has_arable = self.markets[mid].has_arable;
+
+                let mut best_rid: Option<usize> = None;
+                let mut best_margin = 0.25 + (self.banks[mid].lending_rate / 100.0) * 2.5;
+
+                for (rid, rcp) in RECIPES.iter().enumerate() {
+                    if (rcp.out_comm == comm::RAW_MAT && !has_ore) || (rcp.out_comm == comm::FOOD && !has_arable) {
+                        continue;
+                    }
+                    let raw_ceil = COMMS[comm::RAW_MAT].init_price_eur * 9.0 * scale;
+                    let stl_ceil = COMMS[comm::STEEL].init_price_eur * 9.0 * scale;
+                    if (rcp.in_raw > 0.0 && self.markets[mid].clearing_price[comm::RAW_MAT] > raw_ceil)
+                        || (rcp.in_steel > 0.0 && self.markets[mid].clearing_price[comm::STEEL] > stl_ceil)
+                    {
+                        continue;
+                    }
+                    let out_p = self.markets[mid].clearing_price[rcp.out_comm];
+                    let cost = rcp.in_raw * self.markets[mid].clearing_price[comm::RAW_MAT]
+                        + rcp.in_steel * self.markets[mid].clearing_price[comm::STEEL]
+                        + rcp.in_manual * self.markets[mid].clearing_price[comm::MANUAL_LABOR]
+                        + rcp.in_skilled * self.markets[mid].clearing_price[comm::SKILLED_LABOR];
+                    let margin = (out_p - cost) / cost.max(1.0);
+                    if margin > best_margin {
+                        best_margin = margin;
+                        best_rid = Some(rid);
+                    }
+                }
+
+                if let Some(rid) = best_rid {
+                    let init_k = 12.0;
+                    let loan_amt = 650.0 * scale;
+                    let b = &mut self.banks[mid];
+                    if b.car_lending_capacity() >= loan_amt {
+                        b.loans += loan_amt;
+                        net_credit[cur] += loan_amt;
+                        let id = self.producers.len();
+                        self.producers.push(Producer {
+                            id,
+                            market_id: mid,
+                            currency_id: cur,
+                            recipe_id: rid,
+                            capacity: init_k,
+                            tfp: 1.05,
+                            cash: loan_amt * 0.75,
+                            debt: loan_amt,
+                            inv: [0.0; NUM_COMMS],
+                            beliefs: PriceBelief::default_array(scale),
+                            last_runs: 0.0,
+                            last_profit: 0.0,
+                            distress_weeks: 0,
+                            bankrupt: false,
+                            is_greenfield: true,
+                            was_automated: false,
+                        });
+                        if let Some(pop) = self.pops.iter_mut().find(|h| h.market_id == mid && h.labor_comm == comm::MANUAL_LABOR) {
+                            pop.cash += loan_amt * 0.25;
+                        }
+                        self.greenfields_spawned += 1;
+                    }
+                }
+            }
+        }
+
         // Phase 6: Exact zero-vault M1 conservation audit
         for cur in 0..NUM_CURRS {
             self.cum_credit[cur] += net_credit[cur];
@@ -999,9 +1124,9 @@ impl World {
             Trader { id: 2, market_a: 1, market_b: 2, cash_eur: 4500.0, cash_chf: 5400.0, inv_a: [4.0; 4], inv_b: [4.0; 4], net_flow_ab: [0.0; 4], tariff_ab: 0.03, freight_eur: 1.0 },
         ];
         let developers = vec![
-            Developer { id: 0, market_id: 0, currency_id: curr::EUR, housing_stock: 80.0, land_cap: 140.0, avail_rent: 80.0, house_price: 120.0, steel_per_unit: 2.6, labor_per_unit: 2.0, inv_steel: 10.0, inv_labor: 0.0, pipeline: [0.0; 4], target_build: 0.0, units_built: 0.0, cash: 320.0, debt: 0.0, beliefs: PriceBelief::default_array(1.0) },
-            Developer { id: 1, market_id: 1, currency_id: curr::EUR, housing_stock: 72.0, land_cap: 145.0, avail_rent: 72.0, house_price: 110.0, steel_per_unit: 2.6, labor_per_unit: 2.0, inv_steel: 10.0, inv_labor: 0.0, pipeline: [0.0; 4], target_build: 0.0, units_built: 0.0, cash: 300.0, debt: 0.0, beliefs: PriceBelief::default_array(1.0) },
-            Developer { id: 2, market_id: 2, currency_id: curr::CHF, housing_stock: 34.0, land_cap: 45.0,  avail_rent: 34.0, house_price: 180.0, steel_per_unit: 2.8, labor_per_unit: 2.2, inv_steel: 10.0, inv_labor: 0.0, pipeline: [0.0; 4], target_build: 0.0, units_built: 0.0, cash: 420.0, debt: 0.0, beliefs: PriceBelief::default_array(init_fx) },
+            Developer { id: 0, market_id: 0, currency_id: curr::EUR, housing_stock: 80.0, land_cap: 140.0, avail_rent: 80.0, house_price: 120.0, steel_per_unit: 2.6, labor_per_unit: 2.0, inv_steel: 10.0, inv_labor: 0.0, pipeline: [0.0; 4], target_build: 0.0, units_built: 0.0, cash: 320.0, debt: 0.0, distress_weeks: 0, bankrupt: false, beliefs: PriceBelief::default_array(1.0) },
+            Developer { id: 1, market_id: 1, currency_id: curr::EUR, housing_stock: 72.0, land_cap: 145.0, avail_rent: 72.0, house_price: 110.0, steel_per_unit: 2.6, labor_per_unit: 2.0, inv_steel: 10.0, inv_labor: 0.0, pipeline: [0.0; 4], target_build: 0.0, units_built: 0.0, cash: 300.0, debt: 0.0, distress_weeks: 0, bankrupt: false, beliefs: PriceBelief::default_array(1.0) },
+            Developer { id: 2, market_id: 2, currency_id: curr::CHF, housing_stock: 34.0, land_cap: 45.0,  avail_rent: 34.0, house_price: 180.0, steel_per_unit: 2.8, labor_per_unit: 2.2, inv_steel: 10.0, inv_labor: 0.0, pipeline: [0.0; 4], target_build: 0.0, units_built: 0.0, cash: 420.0, debt: 0.0, distress_weeks: 0, bankrupt: false, beliefs: PriceBelief::default_array(init_fx) },
         ];
         let banks = vec![
             Bank { id: 0, market_id: 0, currency_id: curr::EUR, name: "Ruhr Commercial Bank",      deposits: 0.0, loans: 0.0, equity: 4200.0, lending_rate: 2.2, deposit_rate: 0.2, npl_cum: 0.0, credit_frozen: false },
@@ -1037,5 +1162,51 @@ mod tests {
         }
         assert!(w.max_res[curr::EUR] < 1e-8);
         assert!(w.max_res[curr::CHF] < 1e-8);
+    }
+
+    #[test]
+    fn bank_loans_equal_sum_of_borrower_debt_every_tick() {
+        let mut w = World::seed_three_markets(false);
+        for _ in 0..40 {
+            w.step_tick();
+            for b in &w.banks {
+                let prod_debt: f64 = w.producers.iter()
+                    .filter(|p| p.market_id == b.market_id)
+                    .map(|p| p.debt)
+                    .sum();
+                let dev_debt: f64 = w.developers.iter()
+                    .filter(|d| d.market_id == b.market_id)
+                    .map(|d| d.debt)
+                    .sum();
+                assert!(
+                    (b.loans - (prod_debt + dev_debt)).abs() < 1e-6,
+                    "Bank {} loans {} != borrower debt {}",
+                    b.name, b.loans, prod_debt + dev_debt
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn developer_capitalizes_unpaid_interest_and_defaults_after_8_weeks() {
+        let mut w = World::seed_three_markets(false);
+        let d_id = 0;
+        w.developers[d_id].cash = 0.0;
+        w.developers[d_id].debt = 1000.0;
+        w.banks[0].loans = 1000.0;
+        let init_loans = w.banks[0].loans;
+
+        // Tick 1: unpaid interest must be capitalized into both d.debt and b.loans
+        w.step_tick();
+        assert!(w.developers[d_id].debt > init_loans || w.developers[d_id].distress_weeks > 0);
+        assert!((w.banks[0].loans - w.developers[d_id].debt - w.producers.iter().filter(|p| p.market_id == 0).map(|p| p.debt).sum::<f64>()).abs() < 1e-6);
+
+        // Force 8 missed weeks -> developer must default and waive debt once
+        for _ in 0..8 {
+            w.developers[d_id].cash = 0.0;
+            w.step_tick();
+        }
+        assert!(w.developers[d_id].bankrupt);
+        assert_eq!(w.developers[d_id].debt, 0.0);
     }
 }
